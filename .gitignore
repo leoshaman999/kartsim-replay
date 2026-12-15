@@ -1,0 +1,22 @@
+# Local KartSim clone & game resource caches
+KartSim/
+p3553/
+p3553-cache/
+.app-profile/
+
+# Build outputs & virtual environments
+dist-kartsim/
+dist-release/
+build/
+dist/
+*.spec
+.venv/
+__pycache__/
+*.py[cod]
+
+# User local configs / recordings
+settings.json
+*.mp4
+*.webm
+.DS_Store
+Thumbs.db
