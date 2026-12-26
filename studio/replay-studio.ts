@@ -157,6 +157,37 @@ interface PendingAutoPlay {
   sourceId?: string;
 }
 
+interface StudioAudioContext {
+  state?: AudioContextState | string;
+  createMediaStreamDestination?: () => MediaStreamAudioDestinationNode;
+  suspend?: () => Promise<void>;
+  resume?: () => Promise<void>;
+}
+
+interface RecordingDiagnostics {
+  filename: string | null;
+  mimeType: string;
+  hasAudio: boolean;
+  audioTrackCount: number;
+  videoTrackCount: number;
+  fallbackReason: string | null;
+  sizeBytes: number;
+  activeTapCount: number;
+  targetWidth: number;
+  targetHeight: number;
+  actualWidth: number;
+  actualHeight: number;
+  clampedByHardware: boolean;
+  resolutionNote: string | null;
+  targetBitrateMbps: number;
+  renderedFrames: number;
+  expectedFrames: number;
+  droppedFrames: number;
+  effectiveFps: number;
+  maxFrameGapMs: number;
+  recordDurationSec: number;
+}
+
 interface StudioDiagnostics {
   version: string;
   headlessMode: boolean;
@@ -171,6 +202,7 @@ interface StudioDiagnostics {
   finishCrossedElapsedMs: number | null;
   showResultEvent: { elapsedMs: number; bestMs: number; isNewRecord: boolean; counts: Record<string, unknown> } | null;
   lastResult: { status: string; elapsedMs: number; runMs: number } | null;
+  lastRecording: RecordingDiagnostics | null;
   lastError: string | null;
   setSpeed: (mult: number) => void;
   selectCharacterById: (itemId: number) => boolean;
@@ -192,7 +224,7 @@ declare global {
 let activeController: ReadyHomeController | undefined;
 let activeClock: StudioViewClock | undefined;
 let activeAiRequest: StudioAIRaceRequest | undefined;
-let activeAudioCtx: { suspend?(): Promise<void>; resume?(): Promise<void> } | undefined;
+let activeAudioCtx: StudioAudioContext | undefined;
 let loadedFingering: LoadedFingering | undefined;
 let pendingAutoPlay: PendingAutoPlay | undefined;
 let localItems: LocalFingeringItem[] = [];
@@ -255,6 +287,7 @@ const diag: StudioDiagnostics = {
   finishCrossedElapsedMs: null,
   showResultEvent: null,
   lastResult: null,
+  lastRecording: null,
   lastError: null,
   setSpeed(mult: number) {
     opts.speedMultiplier = mult;
@@ -617,59 +650,549 @@ function formatRaceMs(ms: number | undefined | null): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
 }
 
-interface ActiveRecorder {
-  stopAndDownload: (filenameBase: string) => void;
+const audioTapBuses = new WeakMap<AudioContext, GainNode>();
+let activeAudioTapCount = 0;
+let audioTapHookInstalled = false;
+
+function getOrCreateAudioTapBus(ctx: AudioContext): GainNode {
+  let bus = audioTapBuses.get(ctx);
+  if (!bus) {
+    bus = ctx.createGain();
+    bus.gain.value = 1;
+    audioTapBuses.set(ctx, bus);
+  }
+  return bus;
 }
 
-function startCanvasRecorder(root: HTMLElement): ActiveRecorder | undefined {
+function installAudioTapHook(): void {
+  if (
+    audioTapHookInstalled ||
+    typeof AudioNode === "undefined" ||
+    typeof AudioDestinationNode === "undefined" ||
+    typeof AudioContext === "undefined"
+  ) {
+    return;
+  }
+  audioTapHookInstalled = true;
+  const origConnect = AudioNode.prototype.connect;
+  AudioNode.prototype.connect = function (
+    this: AudioNode,
+    destination: AudioNode | AudioParam,
+    outputIndex?: number,
+  ): AudioNode | void {
+    const result = origConnect.apply(this, arguments as unknown as Parameters<typeof origConnect>);
+    if (
+      destination instanceof AudioDestinationNode &&
+      this.context instanceof AudioContext &&
+      destination === this.context.destination
+    ) {
+      try {
+        const bus = getOrCreateAudioTapBus(this.context);
+        if (this !== bus) {
+          if (typeof outputIndex === "number") {
+            origConnect.call(this, bus, outputIndex);
+          } else {
+            origConnect.call(this, bus);
+          }
+        }
+      } catch {
+        // Never disrupt live speaker playback if mirroring fails.
+      }
+    }
+    return result;
+  } as typeof AudioNode.prototype.connect;
+}
+
+const RECORD_TARGET_WIDTH = 1920;
+const RECORD_TARGET_HEIGHT = 1080;
+const RECORD_TARGET_FPS = 60;
+const RECORD_VIDEO_BITRATE = 30_000_000;
+const RECORD_TARGET_BITRATE_MBPS = RECORD_VIDEO_BITRATE / 1_000_000;
+
+interface StudioRenderApp {
+  renderer?: {
+    setDrawingBufferSize?: (width: number, height: number, pixelRatio: number) => void;
+    getContext?: () => WebGLRenderingContext | WebGL2RenderingContext | null;
+  };
+  configureBackbuffer?: () => void;
+}
+
+interface RecordingBackbufferSession {
+  targetWidth: number;
+  targetHeight: number;
+  actualWidth: number;
+  actualHeight: number;
+  clampedByHardware: boolean;
+  resolutionNote: string | null;
+  restore: () => void;
+}
+
+function applyRecordingBackbuffer(
+  canvas: HTMLCanvasElement | null,
+  targetWidth: number,
+  targetHeight: number,
+): RecordingBackbufferSession {
+  const app = (typeof window !== "undefined"
+    ? (window as unknown as { __kartRenderQaApp?: StudioRenderApp }).__kartRenderQaApp
+    : undefined);
+  const renderer = app?.renderer;
+  const origConfigure = app?.configureBackbuffer;
+  const origSetSize = renderer?.setDrawingBufferSize;
+  let restored = false;
+
+  if (!app || !renderer || typeof origConfigure !== "function" || typeof origSetSize !== "function") {
+    const actualWidth = canvas?.width ?? 0;
+    const actualHeight = canvas?.height ?? 0;
+    return {
+      targetWidth,
+      targetHeight,
+      actualWidth,
+      actualHeight,
+      clampedByHardware: actualWidth < targetWidth || actualHeight < targetHeight,
+      resolutionNote: "未找到主渲染器 resize 接口，维持当前画布尺寸",
+      restore() {
+        restored = true;
+      },
+    };
+  }
+
+  let clampedByHardware = false;
+  let resolutionNote: string | null = null;
+
+  const gl = renderer.getContext?.() ?? null;
+  const maxRb = gl ? Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || 0 : 0;
+  const maxTex = gl ? Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0 : 0;
+  const maxVp = gl ? (gl.getParameter(gl.MAX_VIEWPORT_DIMS) as ArrayLike<number> | null) : null;
+  const maxVpW = maxVp ? Number(maxVp[0]) || 0 : 0;
+  const maxVpH = maxVp ? Number(maxVp[1]) || 0 : 0;
+  const capW = Math.min(targetWidth, ...[maxRb, maxTex, maxVpW].filter(v => v > 0));
+  const capH = Math.min(targetHeight, ...[maxRb, maxTex, maxVpH].filter(v => v > 0));
+
+  const wrappedConfigure = () => {
+    const curOrigSet = renderer.setDrawingBufferSize;
+    if (typeof curOrigSet !== "function") {
+      origConfigure.call(app);
+      return;
+    }
+    renderer.setDrawingBufferSize = (w: number, h: number, _s: number) => {
+      let scale = Math.min(capW / w, capH / h);
+      if (Math.floor(w * scale) < Math.floor(capW) && Math.floor(h * scale) < Math.floor(capH)) {
+        scale += Number.EPSILON * Math.max(1, scale);
+      }
+      curOrigSet.call(renderer, w, h, scale);
+    };
+    try {
+      origConfigure.call(app);
+    } finally {
+      renderer.setDrawingBufferSize = curOrigSet;
+    }
+  };
+
+  app.configureBackbuffer = wrappedConfigure;
+  try {
+    wrappedConfigure();
+  } catch (err) {
+    if (app.configureBackbuffer === wrappedConfigure) {
+      app.configureBackbuffer = origConfigure;
+    }
+    throw err;
+  }
+
+  const actualWidth = canvas?.width ?? 0;
+  const actualHeight = canvas?.height ?? 0;
+
+  if (actualWidth < targetWidth || actualHeight < targetHeight) {
+    clampedByHardware = true;
+    const hwLimits = [
+      maxRb > 0 ? `RB=${maxRb}` : "",
+      maxTex > 0 ? `TEX=${maxTex}` : "",
+      maxVpW > 0 && maxVpH > 0 ? `VP=${maxVpW}x${maxVpH}` : "",
+    ].filter(Boolean).join(", ");
+    resolutionNote = `受画布或硬件上限影响，实际渲染 ${actualWidth}x${actualHeight}${hwLimits ? ` (${hwLimits})` : ""}`;
+  }
+
+  return {
+    targetWidth,
+    targetHeight,
+    actualWidth,
+    actualHeight,
+    clampedByHardware,
+    resolutionNote,
+    restore() {
+      if (restored) return;
+      restored = true;
+      if (app.configureBackbuffer === wrappedConfigure) {
+        app.configureBackbuffer = origConfigure;
+      }
+      try {
+        app.configureBackbuffer?.();
+      } catch {
+        // ignore restore failures during teardown
+      }
+    },
+  };
+}
+
+interface ActiveRecorder {
+  stopAndDownload: (filenameBase: string) => void;
+  abort: () => void;
+}
+
+function startCanvasRecorder(
+  root: HTMLElement,
+  audioCtx?: StudioAudioContext,
+  backbuffer?: RecordingBackbufferSession,
+): ActiveRecorder | undefined {
   const canvas = (root.querySelector("canvas") ?? document.querySelector("canvas")) as HTMLCanvasElement | null;
   if (!canvas || typeof canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
-    setStatus("浏览器不支持 canvas 录屏（MediaRecorder），已跳过录制。", "warn");
+    backbuffer?.restore();
+    const reason = "浏览器不支持 canvas 录屏（MediaRecorder）";
+    diag.lastRecording = {
+      filename: null,
+      mimeType: "",
+      hasAudio: false,
+      audioTrackCount: 0,
+      videoTrackCount: 0,
+      fallbackReason: reason,
+      sizeBytes: 0,
+      activeTapCount: activeAudioTapCount,
+      targetWidth: backbuffer?.targetWidth ?? RECORD_TARGET_WIDTH,
+      targetHeight: backbuffer?.targetHeight ?? RECORD_TARGET_HEIGHT,
+      actualWidth: canvas?.width ?? 0,
+      actualHeight: canvas?.height ?? 0,
+      clampedByHardware: false,
+      resolutionNote: backbuffer?.resolutionNote ?? null,
+      targetBitrateMbps: RECORD_TARGET_BITRATE_MBPS,
+      renderedFrames: 0,
+      expectedFrames: 0,
+      droppedFrames: 0,
+      effectiveFps: 0,
+      maxFrameGapMs: 0,
+      recordDurationSec: 0,
+    };
+    setStatus(`${reason}，已跳过录制。`, "warn");
     return undefined;
   }
-  const candidates = [
+
+  const canvasStream = canvas.captureStream(RECORD_TARGET_FPS);
+  let audioTap: GainNode | undefined;
+  let mediaStreamDest: MediaStreamAudioDestinationNode | undefined;
+  let audioTracks: MediaStreamTrack[] = [];
+  let tapConnected = false;
+  let fallbackReason: string | null = null;
+  let suspendWarned = false;
+
+  const releaseAudioTap = () => {
+    if (tapConnected && audioTap && mediaStreamDest) {
+      try {
+        audioTap.disconnect(mediaStreamDest);
+      } catch {
+        // ignore disconnect failures on closed contexts
+      }
+      tapConnected = false;
+      activeAudioTapCount = Math.max(0, activeAudioTapCount - 1);
+    }
+    if (mediaStreamDest) {
+      for (const track of mediaStreamDest.stream.getTracks()) track.stop();
+      mediaStreamDest = undefined;
+    }
+    audioTap = undefined;
+    audioTracks = [];
+  };
+
+  if (!audioCtx) {
+    fallbackReason = "未获取到音频上下文";
+  } else if (audioCtx.state === "closed") {
+    fallbackReason = "音频上下文已关闭";
+  } else if (typeof audioCtx.createMediaStreamDestination !== "function") {
+    fallbackReason = "当前环境不支持音频流导出";
+  } else {
+    try {
+      const nativeCtx = audioCtx as AudioContext;
+      audioTap = getOrCreateAudioTapBus(nativeCtx);
+      mediaStreamDest = nativeCtx.createMediaStreamDestination();
+      audioTap.connect(mediaStreamDest);
+      tapConnected = true;
+      activeAudioTapCount++;
+      audioTracks = mediaStreamDest.stream.getAudioTracks();
+      if (audioTracks.length === 0) {
+        releaseAudioTap();
+        fallbackReason = "未能创建音轨";
+      } else if (audioCtx.state === "suspended") {
+        const warnSuspended = () => {
+          if (!suspendWarned) {
+            suspendWarned = true;
+            setStatus("音频上下文处于暂停状态（需点击页面启用声音），本次录屏可能无声。", "warn");
+          }
+        };
+        if (typeof audioCtx.resume === "function") {
+          void audioCtx.resume().then(() => {
+            if (audioCtx.state !== "running") warnSuspended();
+          }, warnSuspended);
+        } else {
+          warnSuspended();
+        }
+      }
+    } catch (err) {
+      releaseAudioTap();
+      fallbackReason = `音轨初始化失败（${err instanceof Error ? err.message : String(err)}）`;
+    }
+  }
+
+  if (fallbackReason) {
+    setStatus(`无法录制游戏声音（${fallbackReason}），已退回无声录屏。`, "warn");
+  }
+
+  const avCandidates = [
+    "video/mp4;codecs=avc1.64002a,mp4a.40.2",
+    "video/mp4;codecs=avc1.640028,mp4a.40.2",
+    "video/webm;codecs=vp9,opus",
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+  ];
+  const videoOnlyCandidates = [
+    "video/mp4;codecs=avc1.64002a",
+    "video/mp4;codecs=avc1.640028",
+    "video/webm;codecs=vp9",
     "video/mp4;codecs=avc1.42E01E",
     "video/mp4",
-    "video/webm;codecs=vp9",
     "video/webm;codecs=vp8",
     "video/webm",
   ];
-  const mimeType = candidates.find(m => MediaRecorder.isTypeSupported(m)) ?? "";
-  const stream = canvas.captureStream(60);
   const chunks: Blob[] = [];
-  const recorder = new MediaRecorder(stream, {
-    ...(mimeType ? { mimeType } : {}),
-    videoBitsPerSecond: 12_000_000,
-  });
-  recorder.ondataavailable = (ev: BlobEvent) => {
-    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+
+  const tryStart = (
+    targetStream: MediaStream,
+    candidates: string[],
+    withAudio: boolean,
+  ): { recorder: MediaRecorder; mimeType: string } | undefined => {
+    const supported = candidates.filter(m => MediaRecorder.isTypeSupported(m));
+    const attempts = supported.length > 0 ? [...supported, ""] : [""];
+    for (const candidate of attempts) {
+      try {
+        const rec = new MediaRecorder(targetStream, {
+          ...(candidate ? { mimeType: candidate } : {}),
+          videoBitsPerSecond: RECORD_VIDEO_BITRATE,
+          ...(withAudio ? { audioBitsPerSecond: 192_000 } : {}),
+        });
+        rec.ondataavailable = (ev: BlobEvent) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        rec.start(500);
+        return { recorder: rec, mimeType: rec.mimeType || candidate };
+      } catch {
+        chunks.length = 0;
+      }
+    }
+    return undefined;
   };
-  recorder.start(500);
+
+  let stream: MediaStream = canvasStream;
+  let hasAudio = false;
+  let started: { recorder: MediaRecorder; mimeType: string } | undefined;
+
+  if (audioTracks.length > 0) {
+    const combinedStream = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks]);
+    started = tryStart(combinedStream, avCandidates, true);
+    if (started) {
+      stream = combinedStream;
+      hasAudio = true;
+    } else {
+      releaseAudioTap();
+      fallbackReason = "浏览器不支持当前音视频编码";
+      setStatus(`无法录制游戏声音（${fallbackReason}），已退回无声录屏。`, "warn");
+    }
+  }
+
+  if (!started) {
+    started = tryStart(canvasStream, videoOnlyCandidates, false);
+    if (!started) {
+      releaseAudioTap();
+      for (const track of canvasStream.getTracks()) track.stop();
+      backbuffer?.restore();
+      const reason = "无法启动 MediaRecorder";
+      diag.lastRecording = {
+        filename: null,
+        mimeType: "",
+        hasAudio: false,
+        audioTrackCount: 0,
+        videoTrackCount: 0,
+        fallbackReason: reason,
+        sizeBytes: 0,
+        activeTapCount: activeAudioTapCount,
+        targetWidth: backbuffer?.targetWidth ?? RECORD_TARGET_WIDTH,
+        targetHeight: backbuffer?.targetHeight ?? RECORD_TARGET_HEIGHT,
+        actualWidth: backbuffer?.actualWidth ?? canvas.width,
+        actualHeight: backbuffer?.actualHeight ?? canvas.height,
+        clampedByHardware: backbuffer?.clampedByHardware ?? false,
+        resolutionNote: backbuffer?.resolutionNote ?? null,
+        targetBitrateMbps: RECORD_TARGET_BITRATE_MBPS,
+        renderedFrames: 0,
+        expectedFrames: 0,
+        droppedFrames: 0,
+        effectiveFps: 0,
+        maxFrameGapMs: 0,
+        recordDurationSec: 0,
+      };
+      setStatus(`录屏启动失败：${reason}。`, "err");
+      return undefined;
+    }
+    stream = canvasStream;
+  }
+
+  const { recorder, mimeType } = started;
+  const videoTrackCount = stream.getVideoTracks().length;
+  const audioTrackCount = stream.getAudioTracks().length;
+  const targetWidth = backbuffer?.targetWidth ?? RECORD_TARGET_WIDTH;
+  const targetHeight = backbuffer?.targetHeight ?? RECORD_TARGET_HEIGHT;
+  const actualWidth = backbuffer?.actualWidth ?? canvas.width;
+  const actualHeight = backbuffer?.actualHeight ?? canvas.height;
+  const clampedByHardware = backbuffer?.clampedByHardware ?? (actualWidth < targetWidth || actualHeight < targetHeight);
+  const resolutionNote = backbuffer?.resolutionNote ?? null;
+
+  if (resolutionNote) {
+    setStatus(`${resolutionNote}。`, "warn");
+  }
+
+  const recordStartPerfMs = performance.now();
+  let rafHandle: number | undefined;
+  let renderedFrames = 0;
+  let lastRafPerfMs = recordStartPerfMs;
+  let maxFrameGapMs = 0;
+  let finalFrameStats: {
+    renderedFrames: number;
+    expectedFrames: number;
+    droppedFrames: number;
+    effectiveFps: number;
+    maxFrameGapMs: number;
+    recordDurationSec: number;
+  } | undefined;
   let stopped = false;
+  let cleaned = false;
+
+  const tickFrame = (nowMs: number) => {
+    if (cleaned) return;
+    renderedFrames++;
+    const gap = nowMs - lastRafPerfMs;
+    if (renderedFrames > 1 && gap > maxFrameGapMs) maxFrameGapMs = gap;
+    lastRafPerfMs = nowMs;
+    rafHandle = requestAnimationFrame(tickFrame);
+  };
+  if (typeof requestAnimationFrame === "function") {
+    rafHandle = requestAnimationFrame(tickFrame);
+  }
+
+  const snapshotFrameStats = () => {
+    if (finalFrameStats) return finalFrameStats;
+    const recordDurationSec = Math.max(0, (performance.now() - recordStartPerfMs) / 1000);
+    const expectedFrames = Math.round(recordDurationSec * RECORD_TARGET_FPS);
+    const droppedFrames = Math.max(0, expectedFrames - renderedFrames);
+    const effectiveFps = recordDurationSec > 0 ? Number((renderedFrames / recordDurationSec).toFixed(2)) : 0;
+    return {
+      renderedFrames,
+      expectedFrames,
+      droppedFrames,
+      effectiveFps,
+      maxFrameGapMs: Number(maxFrameGapMs.toFixed(1)),
+      recordDurationSec: Number(recordDurationSec.toFixed(2)),
+    };
+  };
+
+  const buildDiag = (filename: string | null, sizeBytes: number): RecordingDiagnostics => ({
+    filename,
+    mimeType,
+    hasAudio,
+    audioTrackCount,
+    videoTrackCount,
+    fallbackReason,
+    sizeBytes,
+    activeTapCount: activeAudioTapCount,
+    targetWidth,
+    targetHeight,
+    actualWidth,
+    actualHeight,
+    clampedByHardware,
+    resolutionNote,
+    targetBitrateMbps: RECORD_TARGET_BITRATE_MBPS,
+    ...snapshotFrameStats(),
+  });
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (rafHandle !== undefined && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafHandle);
+      rafHandle = undefined;
+    }
+    finalFrameStats = snapshotFrameStats();
+    releaseAudioTap();
+    for (const track of canvasStream.getTracks()) track.stop();
+    for (const track of stream.getTracks()) track.stop();
+    backbuffer?.restore();
+  };
+
+  diag.lastRecording = buildDiag(null, 0);
 
   return {
     stopAndDownload(filenameBase: string) {
       if (stopped) return;
       stopped = true;
       const ext = mimeType.includes("mp4") ? "mp4" : "webm";
+      const filename = `${filenameBase}.${ext}`;
       recorder.onstop = () => {
-        for (const track of stream.getTracks()) track.stop();
-        if (chunks.length === 0) return;
+        cleanup();
+        if (chunks.length === 0) {
+          diag.lastRecording = buildDiag(null, 0);
+          return;
+        }
         const blob = new Blob(chunks, { type: mimeType || "video/webm" });
+        const d = buildDiag(filename, blob.size);
+        diag.lastRecording = d;
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${filenameBase}.${ext}`;
+        a.download = filename;
         document.body.appendChild(a);
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 10_000);
-        setStatus(`录屏已保存：${filenameBase}.${ext}（${(blob.size / (1024 * 1024)).toFixed(1)} MB）`, "ok");
+        const mb = (blob.size / (1024 * 1024)).toFixed(1);
+        const spec = `${d.actualWidth}x${d.actualHeight} · ${d.effectiveFps}fps · 掉帧 ${d.droppedFrames}`;
+        const clampTag = d.clampedByHardware ? ` · ${d.resolutionNote || "受上限限制"}` : "";
+        if (hasAudio) {
+          setStatus(`录屏已保存：${filename}（${mb} MB · ${spec}${clampTag} · 含音频）`, d.clampedByHardware ? "warn" : "ok");
+        } else {
+          setStatus(`录屏已保存：${filename}（${mb} MB · ${spec}${clampTag} · 无声回退：${fallbackReason || "无可用音轨"}）`, "warn");
+        }
+      };
+      try {
+        if (recorder.state !== "inactive") {
+          recorder.stop();
+        } else {
+          cleanup();
+          diag.lastRecording = buildDiag(null, 0);
+        }
+      } catch {
+        cleanup();
+        diag.lastRecording = buildDiag(null, 0);
+      }
+    },
+    abort() {
+      if (stopped) return;
+      stopped = true;
+      recorder.onstop = () => {
+        cleanup();
+        diag.lastRecording = buildDiag(null, 0);
       };
       try {
         if (recorder.state !== "inactive") recorder.stop();
+        else cleanup();
       } catch {
-        for (const track of stream.getTracks()) track.stop();
+        cleanup();
+      }
+      if (cleaned) {
+        diag.lastRecording = buildDiag(null, 0);
       }
     },
   };
@@ -1611,9 +2134,9 @@ async function launchLoadedFingering(): Promise<void> {
   setStatus(`正在载入 3D 场景：${match.track.titleZh} · ${match.kart.title} · 角色 ${rider.title}…`);
   syncUi();
 
+  let keysOverlay: AIKeyOverlay | undefined;
+  let recorder: ActiveRecorder | undefined;
   try {
-    let keysOverlay: AIKeyOverlay | undefined;
-    let recorder: ActiveRecorder | undefined;
 
     const clock = new StudioViewClock(() => {
       keysOverlay?.update();
@@ -1621,7 +2144,7 @@ async function launchLoadedFingering(): Promise<void> {
     });
     clock.speedMultiplier = opts.recordVideo ? 1 : opts.speedMultiplier;
     activeClock = clock;
-    activeAudioCtx = (host.getAudioContext?.() as { suspend?(): Promise<void>; resume?(): Promise<void> } | undefined);
+    activeAudioCtx = host.getAudioContext?.() as StudioAudioContext | undefined;
     seekTargetCursor = null;
 
     const ai: StudioAIRaceRequest = {
@@ -1733,15 +2256,21 @@ async function launchLoadedFingering(): Promise<void> {
       throw new Error("3D 比赛未能成功启动，请检查所选赛道与车辆资源。");
     }
 
-    activeAudioCtx = (host.getAudioContext?.() as { suspend?(): Promise<void>; resume?(): Promise<void> } | undefined);
+    activeAudioCtx = host.getAudioContext?.() as StudioAudioContext | undefined;
     if (opts.showKeyOverlay && !ai.result) {
       keysOverlay = AIKeyOverlay.open(host.root, ai, `${displayDriverName} · ${rider.title} · ${match.kart.title}`);
     }
     if (opts.recordVideo) {
-      recorder = startCanvasRecorder(host.root);
+      const recCanvas = (host.root.querySelector("canvas") ?? document.querySelector("canvas")) as HTMLCanvasElement | null;
+      const backbuffer = applyRecordingBackbuffer(recCanvas, RECORD_TARGET_WIDTH, RECORD_TARGET_HEIGHT);
+      recorder = startCanvasRecorder(host.root, activeAudioCtx, backbuffer);
     }
     syncUi();
   } catch (error) {
+    if (recorder) {
+      recorder.abort();
+      recorder = undefined;
+    }
     isLaunching = false;
     isRacing = false;
     activeAiRequest = undefined;
@@ -1798,5 +2327,7 @@ export function onReplayStudioReady(controller: ReadyHomeController): void {
   })();
 }
 
+// Install Web Audio destination mirror before KartSim creates any AudioContext
+installAudioTapHook();
 // Mount immediately so the clean headless Replay Studio panel is visible from millisecond 0
 mountStudioUi();
