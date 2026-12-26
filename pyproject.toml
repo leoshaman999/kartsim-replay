@@ -1,0 +1,15 @@
+[project]
+name = "kartsim-replay-studio"
+version = "1.0.2"
+description = "Headless 3D offline replay studio for KartSim AI fingering files"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.0",
+]
+
+[tool.uv]
+package = false

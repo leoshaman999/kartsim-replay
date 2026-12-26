@@ -101,7 +101,7 @@ kartsim-replay/
 
 ## 从源码自行构建（完全开源可复现）
 
-环境要求：Node.js 20+、Python 3.10+、Git。
+环境要求：Node.js 20+、uv（自动管理 Python 3.10+ 与打包依赖，Windows 可用 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`，macOS / Linux 可用 `curl -LsSf https://astral.sh/uv/install.sh | sh` 安装）、Git。
 
 ```powershell
 # 1. 克隆本仓库与上游 KartSim 源码（放到同级或子目录均可）
@@ -113,12 +113,12 @@ cd KartSim/client && npm install && cd ../..
 # 2. 编译无头修改版 KartSim 前端到 dist-kartsim/
 node studio/build-replay.mjs
 
-# 3. 直接以源码模式运行（支持 Windows / macOS / Linux）
-python app/standalone_app.py --kartsim-dir ./KartSim/mirror/p3553
+# 3. 直接以源码模式运行（支持 Windows / macOS / Linux，无需预装系统 Python）
+uv run --locked --no-dev python app/standalone_app.py --kartsim-dir ./KartSim/mirror/p3553
 
-# 4. 或打包为独立 Windows 免安装 .exe + 便携压缩包
-pip install pyinstaller
-python app/build_standalone.py
+# 4. 或打包为独立 Windows 免安装 .exe + 便携压缩包（uv 自动安装开发依赖 PyInstaller）
+uv sync --locked
+uv run --locked --group dev python app/build_standalone.py
 ```
 
 ---
